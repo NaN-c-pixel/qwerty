@@ -231,7 +231,17 @@ void read_checkpoint(char* checkpoint, Config* config, TransformerWeights* weigh
     FILE *file = fopen(checkpoint, "rb");
     if (!file) { fprintf(stderr, "Couldn't open file %s\n", checkpoint); exit(EXIT_FAILURE); }
     // read in the config header
-    if (fread(config, sizeof(Config), 1, file) != 1) { exit(EXIT_FAILURE); }
+    if (fread(config, sizeof(Config), 1, file) != 1) {
+        fprintf(stderr, "[MODEL] Failed to read Config header (%u bytes).\\n", (unsigned)sizeof(Config));
+        fclose(file);
+        exit(EXIT_FAILURE);
+    }
+    fprintf(stderr,
+            "[MODEL] Config bytes=%u | dim=%d hidden=%d layers=%d heads=%d kv_heads=%d vocab=%d seq=%d\\n",
+            (unsigned)sizeof(Config),
+            config->dim, config->hidden_dim, config->n_layers,
+            config->n_heads, config->n_kv_heads, config->vocab_size,
+            config->seq_len);
     // negative vocab size is hacky way of signaling unshared weights. bit yikes.
     int shared_weights = config->vocab_size > 0 ? 1 : 0;
     config->vocab_size = abs(config->vocab_size);
