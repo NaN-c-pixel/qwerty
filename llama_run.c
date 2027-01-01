@@ -2,6 +2,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <ctype.h>
 #include <time.h>
 #include <math.h>
@@ -90,25 +91,95 @@ typedef struct {
     ssize_t file_size; // size of the checkpoint file in bytes
 } Transformer;
 
+static void* alloc_run_buffer(const char* name, size_t count) {
+    const uint32_t caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+
+    if (count == 0 || count > SIZE_MAX / sizeof(float)) {
+        fprintf(stderr, "[MEM] Invalid size for %s: %lu elements\n",
+                name, (unsigned long)count);
+        return NULL;
+    }
+
+    size_t bytes = count * sizeof(float);
+    void* ptr = heap_caps_calloc(count, sizeof(float), caps);
+    if (!ptr) {
+        fprintf(stderr,
+                "[MEM] PSRAM allocation failed: %s (%lu bytes). "
+                "PSRAM free=%lu, largest=%lu; internal free=%lu\n",
+                name,
+                (unsigned long)bytes,
+                (unsigned long)heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT),
+                (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT),
+                (unsigned long)heap_caps_get_free_size(MALLOC_CAP_8BIT));
+    } else {
+        fprintf(stderr, "[MEM] Allocated %s: %lu bytes in PSRAM\n",
+                name, (unsigned long)bytes);
+    }
+    return ptr;
+}
+
+static int checked_mul_size(size_t a, size_t b, size_t* result) {
+    if (a != 0 && b > SIZE_MAX / a) return 0;
+    *result = a * b;
+    return 1;
+}
+
 void malloc_run_state(RunState* s, Config* p) {
-    // we calloc instead of malloc to keep valgrind happy
-    int kv_dim = (p->dim * p->n_kv_heads) / p->n_heads;
-    s->x = calloc(p->dim, sizeof(float));
-    s->xb = calloc(p->dim, sizeof(float));
-    s->xb2 = calloc(p->dim, sizeof(float));
-    s->hb = calloc(p->hidden_dim, sizeof(float));
-    s->hb2 = calloc(p->hidden_dim, sizeof(float));
-    s->q = calloc(p->dim, sizeof(float));
-    s->key_cache = calloc(p->n_layers * p->seq_len * kv_dim, sizeof(float));
-    s->value_cache = calloc(p->n_layers * p->seq_len * kv_dim, sizeof(float));
-    s->att = calloc(p->n_heads * p->seq_len, sizeof(float));
-    s->logits = calloc(p->vocab_size, sizeof(float));
-    // ensure all mallocs went fine
-    if (!s->x || !s->xb || !s->xb2 || !s->hb || !s->hb2 || !s->q
-     || !s->key_cache || !s->value_cache || !s->att || !s->logits) {
-        fprintf(stderr, "malloc failed!\n");
+    if (!s || !p || p->dim <= 0 || p->hidden_dim <= 0 ||
+        p->n_layers <= 0 || p->n_heads <= 0 ||
+        p->n_kv_heads <= 0 || p->seq_len <= 0 ||
+        p->vocab_size <= 0 || p->n_kv_heads > p->n_heads) {
+        fprintf(stderr, "[MEM] Invalid model dimensions in checkpoint.\n");
         exit(EXIT_FAILURE);
     }
+
+    memset(s, 0, sizeof(*s));
+
+    size_t kv_numerator = 0;
+    size_t kv_dim = 0;
+    size_t kv_count = 0;
+    size_t layer_seq = 0;
+    size_t att_count = 0;
+    if (!checked_mul_size((size_t)p->dim, (size_t)p->n_kv_heads, &kv_numerator)) {
+        fprintf(stderr, "[MEM] KV dimension overflow.\n");
+        exit(EXIT_FAILURE);
+    }
+    kv_dim = kv_numerator / (size_t)p->n_heads;
+    if (kv_dim == 0 ||
+        !checked_mul_size((size_t)p->n_layers, (size_t)p->seq_len, &layer_seq) ||
+        !checked_mul_size(layer_seq, kv_dim, &kv_count) ||
+        !checked_mul_size((size_t)p->n_heads, (size_t)p->seq_len, &att_count)) {
+        fprintf(stderr, "[MEM] KV-cache/attention size overflow or invalid dimensions.\n");
+        exit(EXIT_FAILURE);
+    }
+
+    fprintf(stderr,
+            "[MEM] Before run-state allocation: PSRAM free=%lu, largest=%lu; internal free=%lu\n",
+            (unsigned long)heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT),
+            (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT),
+            (unsigned long)heap_caps_get_free_size(MALLOC_CAP_8BIT));
+
+    // Put the inference working buffers in external PSRAM, not the small
+    // internal heap. This model's weight mapping already uses PSRAM.
+    s->x           = alloc_run_buffer("x", (size_t)p->dim);
+    s->xb          = alloc_run_buffer("xb", (size_t)p->dim);
+    s->xb2         = alloc_run_buffer("xb2", (size_t)p->dim);
+    s->hb          = alloc_run_buffer("hb", (size_t)p->hidden_dim);
+    s->hb2         = alloc_run_buffer("hb2", (size_t)p->hidden_dim);
+    s->q           = alloc_run_buffer("q", (size_t)p->dim);
+    s->key_cache   = alloc_run_buffer("key_cache", kv_count);
+    s->value_cache = alloc_run_buffer("value_cache", kv_count);
+    s->att         = alloc_run_buffer("att", att_count);
+    s->logits      = alloc_run_buffer("logits", (size_t)p->vocab_size);
+
+    if (!s->x || !s->xb || !s->xb2 || !s->hb || !s->hb2 || !s->q ||
+        !s->key_cache || !s->value_cache || !s->att || !s->logits) {
+        fprintf(stderr, "[MEM] Run-state allocation failed.\n");
+        exit(EXIT_FAILURE);
+    }
+
+    fprintf(stderr, "[MEM] Run-state allocation complete. PSRAM free=%lu\n",
+            (unsigned long)heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
 }
 
 void free_run_state(RunState* s) {
@@ -160,7 +231,17 @@ void read_checkpoint(char* checkpoint, Config* config, TransformerWeights* weigh
     FILE *file = fopen(checkpoint, "rb");
     if (!file) { fprintf(stderr, "Couldn't open file %s\n", checkpoint); exit(EXIT_FAILURE); }
     // read in the config header
-    if (fread(config, sizeof(Config), 1, file) != 1) { exit(EXIT_FAILURE); }
+    if (fread(config, sizeof(Config), 1, file) != 1) {
+        fprintf(stderr, "[MODEL] Failed to read Config header (%u bytes).\\n", (unsigned)sizeof(Config));
+        fclose(file);
+        exit(EXIT_FAILURE);
+    }
+    fprintf(stderr,
+            "[MODEL] Config bytes=%u | dim=%d hidden=%d layers=%d heads=%d kv_heads=%d vocab=%d seq=%d\\n",
+            (unsigned)sizeof(Config),
+            config->dim, config->hidden_dim, config->n_layers,
+            config->n_heads, config->n_kv_heads, config->vocab_size,
+            config->seq_len);
     // negative vocab size is hacky way of signaling unshared weights. bit yikes.
     int shared_weights = config->vocab_size > 0 ? 1 : 0;
     config->vocab_size = abs(config->vocab_size);
