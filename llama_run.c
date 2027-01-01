@@ -2,6 +2,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <ctype.h>
 #include <time.h>
 #include <math.h>
@@ -94,7 +95,7 @@ static void* alloc_run_buffer(const char* name, size_t count) {
     const uint32_t caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
 
     if (count == 0 || count > SIZE_MAX / sizeof(float)) {
-        fprintf(stderr, "[MEM] Invalid size for %s: %lu elements\\n",
+        fprintf(stderr, "[MEM] Invalid size for %s: %lu elements\n",
                 name, (unsigned long)count);
         return NULL;
     }
@@ -104,14 +105,14 @@ static void* alloc_run_buffer(const char* name, size_t count) {
     if (!ptr) {
         fprintf(stderr,
                 "[MEM] PSRAM allocation failed: %s (%lu bytes). "
-                "PSRAM free=%lu, largest=%lu; internal free=%lu\\n",
+                "PSRAM free=%lu, largest=%lu; internal free=%lu\n",
                 name,
                 (unsigned long)bytes,
                 (unsigned long)heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT),
                 (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT),
                 (unsigned long)heap_caps_get_free_size(MALLOC_CAP_8BIT));
     } else {
-        fprintf(stderr, "[MEM] Allocated %s: %lu bytes in PSRAM\\n",
+        fprintf(stderr, "[MEM] Allocated %s: %lu bytes in PSRAM\n",
                 name, (unsigned long)bytes);
     }
     return ptr;
@@ -128,25 +129,32 @@ void malloc_run_state(RunState* s, Config* p) {
         p->n_layers <= 0 || p->n_heads <= 0 ||
         p->n_kv_heads <= 0 || p->seq_len <= 0 ||
         p->vocab_size <= 0 || p->n_kv_heads > p->n_heads) {
-        fprintf(stderr, "[MEM] Invalid model dimensions in checkpoint.\\n");
+        fprintf(stderr, "[MEM] Invalid model dimensions in checkpoint.\n");
         exit(EXIT_FAILURE);
     }
 
     memset(s, 0, sizeof(*s));
 
-    size_t kv_dim = ((size_t)p->dim * (size_t)p->n_kv_heads) /
-                    (size_t)p->n_heads;
+    size_t kv_numerator = 0;
+    size_t kv_dim = 0;
     size_t kv_count = 0;
     size_t layer_seq = 0;
+    size_t att_count = 0;
+    if (!checked_mul_size((size_t)p->dim, (size_t)p->n_kv_heads, &kv_numerator)) {
+        fprintf(stderr, "[MEM] KV dimension overflow.\n");
+        exit(EXIT_FAILURE);
+    }
+    kv_dim = kv_numerator / (size_t)p->n_heads;
     if (kv_dim == 0 ||
         !checked_mul_size((size_t)p->n_layers, (size_t)p->seq_len, &layer_seq) ||
-        !checked_mul_size(layer_seq, kv_dim, &kv_count)) {
-        fprintf(stderr, "[MEM] KV-cache size overflow or invalid dimensions.\\n");
+        !checked_mul_size(layer_seq, kv_dim, &kv_count) ||
+        !checked_mul_size((size_t)p->n_heads, (size_t)p->seq_len, &att_count)) {
+        fprintf(stderr, "[MEM] KV-cache/attention size overflow or invalid dimensions.\n");
         exit(EXIT_FAILURE);
     }
 
     fprintf(stderr,
-            "[MEM] Before run-state allocation: PSRAM free=%lu, largest=%lu; internal free=%lu\\n",
+            "[MEM] Before run-state allocation: PSRAM free=%lu, largest=%lu; internal free=%lu\n",
             (unsigned long)heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT),
             (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT),
             (unsigned long)heap_caps_get_free_size(MALLOC_CAP_8BIT));
@@ -161,16 +169,16 @@ void malloc_run_state(RunState* s, Config* p) {
     s->q           = alloc_run_buffer("q", (size_t)p->dim);
     s->key_cache   = alloc_run_buffer("key_cache", kv_count);
     s->value_cache = alloc_run_buffer("value_cache", kv_count);
-    s->att         = alloc_run_buffer("att", (size_t)p->n_heads * (size_t)p->seq_len);
+    s->att         = alloc_run_buffer("att", att_count);
     s->logits      = alloc_run_buffer("logits", (size_t)p->vocab_size);
 
     if (!s->x || !s->xb || !s->xb2 || !s->hb || !s->hb2 || !s->q ||
         !s->key_cache || !s->value_cache || !s->att || !s->logits) {
-        fprintf(stderr, "[MEM] Run-state allocation failed.\\n");
+        fprintf(stderr, "[MEM] Run-state allocation failed.\n");
         exit(EXIT_FAILURE);
     }
 
-    fprintf(stderr, "[MEM] Run-state allocation complete. PSRAM free=%lu\\n",
+    fprintf(stderr, "[MEM] Run-state allocation complete. PSRAM free=%lu\n",
             (unsigned long)heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
 }
 
